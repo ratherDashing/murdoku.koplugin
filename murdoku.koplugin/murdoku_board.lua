@@ -2,11 +2,11 @@
 Custom-painted widgets for the Murdoku game screen:
   * Board      – the crime scene grid
 
-All drawing is done straight onto the blitbuffer with greys only, so it stays
-crisp on e-ink.
+Drawing uses greys by default, with optional color fills on color screens.
 --]]
 
 local Blitbuffer = require("ffi/blitbuffer")
+local DataStorage = require("datastorage")
 local Device = require("device")
 local Font = require("ui/font")
 local Geom = require("ui/geometry")
@@ -17,10 +17,17 @@ local Size = require("ui/size")
 local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local Puzzle = require("murdoku_puzzle")
+local SVG = require("murdoku_svg")
+local BoardLayout = require("murdoku_boardlayout")
+local BoardPath = require("murdoku_boardpath")
 local Screen = Device.screen
 
 local C = Blitbuffer
 local AREA_TINTS = { C.COLOR_WHITE, C.COLOR_GRAY_E, C.Color8(0xF6), C.COLOR_GRAY_D }
+local COLOR_AREA_TINTS = {
+    C.colorFromString("#F8CFC2"), C.colorFromString("#CBE8DA"),
+    C.colorFromString("#CCDFF6"), C.colorFromString("#F8E3A7"),
+}
 -- Squares nobody can stand on: dark fill, white icon/label.
 local BLOCKED = C.Color8(0x58)
 
@@ -114,9 +121,13 @@ function Board:init()
 
     local range = function() return self.dimen end
     self.ges_events = {
+        TouchBoard = { GestureRange:new{ ges = "touch", range = range } },
+        PanBoard = { GestureRange:new{ ges = "pan", range = range } },
+        PanReleaseBoard = { GestureRange:new{ ges = "pan_release", range = range } },
         TapBoard = { GestureRange:new{ ges = "tap", range = range } },
         HoldBoard = { GestureRange:new{ ges = "hold", range = range } },
         SwipeBoard = { GestureRange:new{ ges = "swipe", range = range } },
+        MultiSwipeBoard = { GestureRange:new{ ges = "multiswipe", range = range } },
     }
 end
 
@@ -174,10 +185,8 @@ function Board:computeRoomLabels()
             c = c + run
         end
     end
-    self.under_label = {}
     for area, b in pairs(best) do
         self.room_label[b.r .. "," .. b.c] = { name = p.rooms[area].name, span = b.span }
-        for c = b.c, b.c + b.span - 1 do self.under_label[b.r .. "," .. c] = true end
     end
 end
 
@@ -205,14 +214,44 @@ end
 -- object's name if there is no icon.
 local lfs = require("libs/libkoreader-lfs")
 local ICON_DIR = (debug.getinfo(1, "S").source:match("^@(.*)/[^/]*$") or ".") .. "/icons/"
+local ICON_CACHE_DIR = DataStorage:getDataDir() .. "/murdoku/icons/"
+local ICON_COLORS = { "#B9473F", "#287B70", "#396FB0", "#B87528" }
+local ICON_LIGHT_COLORS = { "#F0A59A", "#9CD1C1", "#A6C4EF", "#E9C07A" }
+
+local function colorIconFile(fn, id, white)
+    local icon_id = tostring(id):gsub("[^%w_-]", "_")
+    local color_index = ((tonumber(id) or 1) - 1) % #ICON_COLORS + 1
+    local color = (white and ICON_LIGHT_COLORS or ICON_COLORS)[color_index]
+    local color_file = ICON_CACHE_DIR .. "v1_" .. icon_id .. (white and "_light.svg" or ".svg")
+    if lfs.attributes(color_file, "mode") == "file" then return color_file end
+
+    local source = io.open(fn, "r")
+    if not source then return fn end
+    local svg = source:read("*a")
+    source:close()
+    local recolored = SVG.recolorFills(svg, color)
+    if recolored == svg then return fn end
+
+    local root = DataStorage:getDataDir() .. "/murdoku"
+    if lfs.attributes(root, "mode") ~= "directory" then lfs.mkdir(root) end
+    local cache = DataStorage:getDataDir() .. "/murdoku/icons"
+    if lfs.attributes(cache, "mode") ~= "directory" then lfs.mkdir(cache) end
+    local output = io.open(color_file, "w")
+    if not output then return fn end
+    output:write(recolored)
+    output:close()
+    return color_file
+end
 
 function Board:icon(id, white, size)
     self.icons = self.icons or {}
-    local key = id .. (white and "w" or "b") .. size
+    local color_mode = self.game.options.display_mode == "color"
+    local key = id .. (white and "w" or "b") .. (color_mode and "c" or "g") .. size
     local w = self.icons[key]
     if w == nil then
         local fn = ICON_DIR .. (white and "w/" or "") .. id .. ".svg"
         if lfs.attributes(fn, "mode") == "file" then
+            if color_mode then fn = colorIconFile(fn, id, white) end
             local ImageWidget = require("ui/widget/imagewidget")
             w = ImageWidget:new{ file = fn, width = size, height = size, alpha = true, is_icon = true }
         else
@@ -223,26 +262,42 @@ function Board:icon(id, white, size)
     return w
 end
 
-function Board:paintObject(bb, id, obj, blocked, cx, cy, cs, marked)
+function Board:paintObject(bb, id, obj, blocked, cx, cy, cs, marked, has_carpet)
     local pad = math.max(2, math.floor(cs * 0.08))
-    local size = math.floor(cs * (blocked and 0.72 or 0.62))
+    local note_height = self.f_note.ftsize:getHeightAndAscender()
+    local icon_pad = math.max(2, math.floor(cs * 0.04))
+    local left, right = cx + icon_pad, cx + cs - icon_pad
+    if has_carpet and not blocked then
+        local carpet_size = math.floor(cs * 0.22)
+        right = cx + cs - carpet_size - 2 * icon_pad
+    end
+
+    local size, ix, iy
+    if blocked then
+        size = math.floor(cs * 0.72)
+        ix = math.floor(cx + (cs - size) / 2)
+        iy = math.floor(cy + (cs - size) / 2)
+    else
+        ix, iy, size = BoardLayout.noteSafeBox(cx, cy, cs, math.floor(cs * 0.62), note_height, left, right)
+    end
     local img = self:icon(id, blocked, size)
     if img then
-        local ix = math.floor(cx + (cs - size) / 2)
-        local iy = math.floor(cy + (cs - size) / 2 + (blocked and 0 or cs * 0.06))
         img:paintTo(bb, ix, iy)
         if marked then bb:lightenRect(ix, iy, size, size, 0.65) end
         return
     end
-    local f, label = self:objectLabel(obj.name, cs - 2 * pad)
     if blocked then
+        local f, label = self:objectLabel(obj.name, cs - 2 * pad)
         drawCentered(bb, f, label, cx + cs / 2, cy + cs / 2, C.COLOR_WHITE)
     elseif not marked then
-        local fh = self.f_object.ftsize:getHeightAndAscender()
+        local f, label = self:objectLabel(obj.name, right - left)
+        local fh = f.ftsize:getHeightAndAscender()
         local bh = math.floor(fh + pad)
-        local by = math.floor(cy + cs - pad - bh)
-        bb:paintBorder(cx + pad, by, cs - 2 * pad, bh, 2, C.COLOR_GRAY_5)
-        drawCentered(bb, f, label, cx + cs / 2, by + bh / 2, C.COLOR_GRAY_2)
+        local content_top = cy + math.max(2, math.floor(cs * 0.06))
+        local content_bottom = BoardLayout.noteTop(cy, cs, note_height) - math.max(2, math.floor(cs * 0.03))
+        local by = math.floor(content_top + (content_bottom - content_top - bh) / 2)
+        bb:paintBorder(left, by, right - left, bh, 2, C.COLOR_GRAY_5)
+        drawCentered(bb, f, label, (left + right) / 2, by + bh / 2, C.COLOR_GRAY_2)
     end
 end
 
@@ -277,6 +332,8 @@ function Board:paintTo(bb, x, y)
     local cs = self.cell
     local ox, oy = x + self.label_w, y + self.label_h
     local opts = g.options
+    local display_mode = opts.display_mode or "grayscale"
+    local use_color = display_mode == "color"
 
     bb:paintRect(x, y, self.dimen.w, self.dimen.h, C.COLOR_WHITE)
 
@@ -313,32 +370,43 @@ function Board:paintTo(bb, x, y)
             elseif blocked then
                 bb:paintRect(cx, cy, cs, cs, BLOCKED)
             else
-                bb:paintRect(cx, cy, cs, cs, AREA_TINTS[self.tint[cell.area]] or C.COLOR_WHITE)
+                local tint_index = self.tint[cell.area]
+                if use_color then
+                    local tint = COLOR_AREA_TINTS[tint_index]
+                    if Screen.night_mode then tint = tint:invert() end
+                    bb:paintRectRGB32(cx, cy, cs, cs, tint)
+                else
+                    bb:paintRect(cx, cy, cs, cs, AREA_TINTS[tint_index] or C.COLOR_WHITE)
+                end
                 self:paintTexture(bb, cell, cx, cy, cs)
                 if hl[k] then self:paintHighlight(bb, cx, cy, cs) end
             end
             if cell.carpet and not cell.void and not blocked then
-                -- rug icon: full size on a bare carpet, small in the corner under an object
+                -- Keep carpet art above the note strip; use a separate corner lane under objects.
                 local alone = not obj
-                local size = math.floor(cs * (alone and 0.62 or 0.3))
-                local img = self:icon(5, false, size)
-                if img and not (who and alone) then
+                if not (who and alone) then
+                    local note_height = self.f_note.ftsize:getHeightAndAscender()
+                    local size = math.floor(cs * (alone and 0.62 or 0.22))
                     local ix, iy
                     if alone then
-                        ix = math.floor(cx + (cs - size) / 2)
-                        iy = math.floor(cy + (cs - size) / 2 + cs * 0.06)
+                        ix, iy, size = BoardLayout.noteSafeBox(cx, cy, cs, size, note_height)
                     else
                         local pad = math.max(2, math.floor(cs * 0.04))
-                        ix, iy = cx + cs - size - pad, cy + cs - size - pad
+                        local right = cx + cs - pad
+                        ix, iy, size = BoardLayout.noteSafeBox(cx, cy, cs, size, note_height,
+                            right - size, right, true, true)
                     end
-                    img:paintTo(bb, ix, iy)
-                    if state.marks[k] then bb:lightenRect(ix, iy, size, size, 0.65) end
+                    local img = self:icon(5, false, size)
+                    if img then
+                        img:paintTo(bb, ix, iy)
+                        if state.marks[k] then bb:lightenRect(ix, iy, size, size, 0.65) end
+                    end
                 end
             end
 
             -- object
             if obj and not cell.void and not (who and not blocked) then
-                self:paintObject(bb, cell.obj, obj, blocked, cx, cy, cs, state.marks[k] and true)
+                self:paintObject(bb, cell.obj, obj, blocked, cx, cy, cs, state.marks[k] and true, cell.carpet)
             end
 
             -- player marks
@@ -361,9 +429,9 @@ function Board:paintTo(bb, x, y)
                 end
             elseif not cell.void and not blocked then
                 if state.marks[k] then
-                    local sz = math.floor(cs * 0.5)
-                    drawCross(bb, math.floor(cx + (cs - sz) / 2), math.floor(cy + (cs - sz) / 2), sz,
-                        math.max(2, math.floor(cs / 18)), C.COLOR_BLACK)
+                    local note_height = self.f_note.ftsize:getHeightAndAscender()
+                    local x, y, size = BoardLayout.noteSafeBox(cx, cy, cs, math.floor(cs * 0.5), note_height)
+                    drawCross(bb, x, y, size, math.min(size, math.max(2, math.floor(cs / 18))), C.COLOR_BLACK)
                 end
                 local notes = state.notes[k]
                 if notes then
@@ -376,11 +444,7 @@ function Board:paintTo(bb, x, y)
                         text = fitText(self.f_note, text, cs - 6, true)
                         local w = textWidth(self.f_note, text, true)
                         local h = self.f_note.ftsize:getHeightAndAscender()
-                        local ny = cy + math.floor(cs * 0.06) + math.floor(self.thick / 2)
-                        -- below an X, or under an area name, the notes go at the bottom
-                        if state.marks[k] or (opts.room_names and self.under_label[k]) then
-                            ny = cy + cs - h - math.floor(cs * 0.04)
-                        end
+                        local ny = BoardLayout.noteTop(cy, cs, h)
                         bb:paintRect(math.floor(cx + (cs - w) / 2) - 2, ny, w + 4, h, C.COLOR_WHITE)
                         drawLeft(bb, self.f_note, text, math.floor(cx + (cs - w) / 2), ny, C.COLOR_BLACK, true)
                     end
@@ -492,24 +556,63 @@ function Board:onHoldBoard(_, ges)
     return true
 end
 
--- Swipe across cells: mark every cell on the straight line with an X.
-function Board:onSwipeBoard(_, ges)
-    local r1, c1 = self:cellAt(ges.pos.x, ges.pos.y)
-    if not r1 or not ges.end_pos then return true end
-    local ex = math.max(self.dimen.x + self.label_w, math.min(ges.end_pos.x, self.dimen.x + self.label_w + self.grid_w - 1))
-    local ey = math.max(self.dimen.y + self.label_h, math.min(ges.end_pos.y, self.dimen.y + self.label_h + self.grid_h - 1))
-    local r2, c2 = self:cellAt(ex, ey)
-    if not r2 then return true end
-    local cells = {}
-    if math.abs(r2 - r1) >= math.abs(c2 - c1) then
-        local step = r2 >= r1 and 1 or -1
-        for r = r1, r2, step do table.insert(cells, { r, c1 }) end
-    else
-        local step = c2 >= c1 and 1 or -1
-        for c = c1, c2, step do table.insert(cells, { r1, c }) end
-    end
-    self.game:onCellsSwipe(cells)
+function Board:onTouchBoard(_, ges)
+    self.swipe_points = { { x = ges.pos.x, y = ges.pos.y } }
     return true
+end
+
+function Board:onPanBoard(_, ges)
+    self.swipe_points = self.swipe_points or {}
+    if #self.swipe_points == 0 and ges.start_pos then
+        table.insert(self.swipe_points, { x = ges.start_pos.x, y = ges.start_pos.y })
+    end
+    if ges.pos then
+        table.insert(self.swipe_points, { x = ges.pos.x, y = ges.pos.y })
+    end
+    return true
+end
+
+-- Convert sampled touch positions into the ordered cells crossed by the stroke.
+function Board:onSwipeBoard(_, ges)
+    local start_pos, end_pos = ges.pos, ges.end_pos
+    local sampled_points = self.swipe_points or {}
+    self.swipe_points = nil
+    if not start_pos or not end_pos then return true end
+
+    local start_row, start_column = self:cellAt(start_pos.x, start_pos.y)
+    if not start_row then return true end
+
+    local min_x = self.dimen.x + self.label_w
+    local min_y = self.dimen.y + self.label_h
+    local max_x = min_x + self.grid_w - 1
+    local max_y = min_y + self.grid_h - 1
+    local points = {}
+    local function addPoint(point)
+        local x = math.max(min_x, math.min(point.x, max_x))
+        local y = math.max(min_y, math.min(point.y, max_y))
+        local row, column = self:cellAt(x, y)
+        if row then table.insert(points, { row, column }) end
+    end
+
+    addPoint(start_pos)
+    for _, point in ipairs(sampled_points) do addPoint(point) end
+    addPoint(end_pos)
+    self.game:onCellsSwipe(BoardPath.cells(points))
+    return true
+end
+
+function Board:onMultiSwipeBoard(_, ges)
+    return self:onSwipeBoard(nil, ges)
+end
+
+function Board:onPanReleaseBoard(_, ges)
+    local sampled_points = self.swipe_points or {}
+    local start_pos = sampled_points[1] or ges.start_pos
+    if not start_pos or not ges.pos then
+        self.swipe_points = nil
+        return true
+    end
+    return self:onSwipeBoard(nil, { pos = start_pos, end_pos = ges.pos })
 end
 
 --------------------------------------------------------------------------------

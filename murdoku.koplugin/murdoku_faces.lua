@@ -10,6 +10,7 @@ hash of the name, so a person always looks the same.
 
 local DataStorage = require("datastorage")
 local lfs = require("libs/libkoreader-lfs")
+local SVG = require("murdoku_svg")
 
 local PLUGIN_DIR = debug.getinfo(1, "S").source:match("^@(.*)/[^/]*$") or "."
 local PARTS = PLUGIN_DIR .. "/faces/parts/"
@@ -24,6 +25,8 @@ local FACIAL = { "full", "full2", "full3", "full4", "goatee1", "goatee2", "chin"
 local GLASSES = { "glasses", "glasses2", "glasses3", "glasses4", "glasses5", "sunglasses", "sunglasses2" }
 local FACES = { "calm", "serious", "suspicious", "smile", "concerned", "cheeky", "solemn", "driven" }
 local HAIR = { "#2c1b18", "#4a312c", "#724133", "#a55728", "#b58143", "#d6b370", "#ecdcbf", "#e8e1e1" }
+local SKIN_COLORS = { "#F2D3B0", "#E0B083", "#C88D5D", "#A7653D", "#74442F", "#D9A080" }
+local CLOTHING_COLORS = { "#3D7186", "#8A4F5D", "#54715A", "#5D5DA2", "#B67532", "#4B6078" }
 local HATS = { [3] = "hatHip", [1001] = "hatBeanie", [1003] = "hatBeanie", [1004] = "turban", [1005] = "hatHip" }
 
 local Faces = {}
@@ -83,10 +86,17 @@ local function part(path)
 end
 
 --- Path to the SVG file for suspect s (created on first use), or nil.
-function Faces.file(s)
+function Faces.file(s, color_mode)
     local sp = Faces.spec(s)
-    local key = table.concat({ sp.head, sp.face, sp.facialHair or "-", sp.accessories or "-", sp.hair:sub(2) }, "_")
-    local fn = CACHE .. "v1_" .. key .. ".svg"
+    local skin, clothing = "#ffffff", "#ffffff"
+    if color_mode then
+        local h = hash(s.name or "?")
+        skin = SKIN_COLORS[h % #SKIN_COLORS + 1]
+        clothing = CLOTHING_COLORS[math.floor(h / 13) % #CLOTHING_COLORS + 1]
+    end
+    local key = table.concat({ sp.head, sp.face, sp.facialHair or "-", sp.accessories or "-",
+        sp.hair:sub(2), skin:sub(2), clothing:sub(2) }, "_")
+    local fn = CACHE .. "v2_" .. key .. ".svg"
     if lfs.attributes(fn, "mode") == "file" then return fn end
     if lfs.attributes(CACHE, "mode") ~= "directory" then
         lfs.mkdir(DataStorage:getDataDir() .. "/murdoku")
@@ -95,7 +105,7 @@ function Faces.file(s)
     local body = part("base.svg") .. part("head/" .. sp.head .. ".svg") .. part("face/" .. sp.face .. ".svg")
     if sp.facialHair then body = body .. part("facialHair/" .. sp.facialHair .. ".svg") end
     if sp.accessories then body = body .. part("accessories/" .. sp.accessories .. ".svg") end
-    body = body:gsub("#SKIN0", "#ffffff"):gsub("#CLOTH0", "#ffffff"):gsub("#HAIR00", sp.hair)
+    body = SVG.replaceTokens(body, { ["#SKIN0"] = skin, ["#CLOTH0"] = clothing, ["#HAIR00"] = sp.hair })
     local f = io.open(fn, "w")
     if not f then return nil end
     f:write('<svg xmlns="http://www.w3.org/2000/svg" width="704" height="704" viewBox="0 0 704 704" fill="none">',

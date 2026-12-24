@@ -9,7 +9,8 @@ Finger-friendly controls (no stylus needed), matching murdoku.com:
   * With nobody selected: tap a square to toggle an X; tap a placed person
     to select them.
   * Toolbar: X (mark mode), eraser, undo, hint, check, menu.
-  * Swipe across squares to X out a whole line at once.
+    * Swipe across squares to note a whole line for the selected suspect, or X
+        out a whole line when nobody is selected.
   * Hold a square (with nobody selected) or a suspect for details.
 --]]
 
@@ -60,6 +61,16 @@ local function fmtTime(secs)
     return string.format("%d:%02d", m, s)
 end
 
+local DISPLAY_MODES = {
+    { id = "grayscale", label = "Grayscale" },
+    { id = "color", label = "Color" },
+}
+local DISPLAY_MODE_LABELS = {}
+for _, mode in ipairs(DISPLAY_MODES) do DISPLAY_MODE_LABELS[mode.id] = mode.label end
+
+-- Bound partial color updates to limit accumulated e-ink ghosting.
+local COLOR_FULL_REFRESH_INTERVAL = 6
+
 local Game = InputContainer:extend{
     puzzle = nil,
     entry = nil,      -- catalogue entry (title, difficulty...)
@@ -70,10 +81,15 @@ local Game = InputContainer:extend{
 function Game:init()
     local p = self.puzzle
     self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+    local display_mode = Store.getOption("display_mode")
+    if not DISPLAY_MODE_LABELS[display_mode] then
+        display_mode = Screen:isColorEnabled() and "color" or "grayscale"
+    end
     self.options = {
         room_names = Store.getOption("room_names", true),
         highlight = Store.getOption("highlight", true),
         textures = Store.getOption("textures", false),
+        display_mode = display_mode,
     }
     local saved = Store.loadState(p.id)
     self.state = {
@@ -96,6 +112,7 @@ function Game:init()
     self.state.history = self.state.history or {}
     self.tool = nil      -- nil | "mark" | "erase"
     self.selected = nil
+    self.locate_notes = false
     self.started_at = Game.now()
     self:updateConflicts()
 
@@ -129,7 +146,7 @@ function Game:buildLayout()
     local body_h = sh - self.title_bar:getHeight() - margin
 
     local function makeToolbar(width)
-        local function toolActive(t) return function() return self.tool == t end end
+        local function toolActive(t) return function() return self:isToolActive(t) end end
         return Widgets.Toolbar:new{
             width = width,
             height = Screen:scaleBySize(46),
@@ -138,6 +155,9 @@ function Game:buildLayout()
                   active = toolActive("mark"), callback = function() self:setTool("mark") end },
                 { id = "erase", icon = "eraser", label = "Eraser: each tap clears a square.",
                   active = toolActive("erase"), callback = function() self:setTool("erase") end },
+                                { id = "locate", icon = "crosshair", label = "Highlight candidate notes for the selected suspect.",
+                                    active = function() return self.locate_notes end,
+                                    callback = function() self:toggleNoteLocator() end },
                 { id = "undo", icon = "undo-2", label = "Undo", callback = function() self:undo() end },
                 { id = "hint", icon = "lightbulb", label = "Hint",
                   enabled = function() return #p.hints > 0 end, callback = function() self:showHint() end },
@@ -262,10 +282,16 @@ end
 function Game:setTool(tool)
     if self.tool == tool then tool = nil end
     self.tool = tool
-    if tool then self.selected = nil end
+    if tool then
+        self.selected = nil
+    end
     self:updateHighlight()
     self:updateClue()
     self:refresh()
+end
+
+function Game:isToolActive(tool)
+    return self.tool == tool or (tool == "mark" and self.tool == nil and self.selected == nil)
 end
 
 -- Text for the strip above the suspect cards.
@@ -295,6 +321,13 @@ function Game:updateClue()
 end
 
 function Game:refresh()
+    if self.options.display_mode == "color" then
+        self.color_refresh_count = (self.color_refresh_count or 0) + 1
+        if self.color_refresh_count >= COLOR_FULL_REFRESH_INTERVAL then
+            self:refreshDisplay(false)
+            return
+        end
+    end
     UIManager:setDirty(self, function() return "ui", self.dimen end)
 end
 
@@ -320,15 +353,12 @@ function Game:action(fn)
 end
 
 function Game:undo()
-    if self.state.solved then
-        UIManager:show(InfoMessage:new{ text = "This case is closed. Use Restart case to play it again.", timeout = 2 })
-        return
-    end
     local h = table.remove(self.state.history)
     if not h then
         UIManager:show(InfoMessage:new{ text = "Nothing to undo.", timeout = 1 })
         return
     end
+    self.state.solved = false
     for i = #h, 1, -1 do
         local field, key, old = h[i][1], h[i][2], h[i][3]
         self.state[field][key] = old
@@ -384,6 +414,12 @@ function Game:select(i)
     self:refresh()
 end
 
+function Game:toggleNoteLocator()
+    self.locate_notes = not self.locate_notes
+    self:updateHighlight()
+    self:refresh()
+end
+
 -- Clear a square: the person on it, its X and its notes (one undo step).
 function Game:erase(r, c)
     local k = r .. "," .. c
@@ -396,18 +432,35 @@ function Game:erase(r, c)
     end)
 end
 
+function Game:changeMark(k, value)
+    self:change("marks", k, value)
+    if value then self:change("notes", k, nil) end
+end
+
 function Game:toggleMark(r, c)
     local k = r .. "," .. c
     if self:occupantAt(r, c) or not Puzzle.standable(self.puzzle, r, c) then return end
-    self:action(function() self:change("marks", k, not self.state.marks[k] or nil) end)
+    self:action(function() self:changeMark(k, not self.state.marks[k] or nil) end)
 end
 
 function Game:toggleNote(i, r, c)
     local k = r .. "," .. c
+    if self.state.marks[k] or self:occupantAt(r, c) or not Puzzle.standable(self.puzzle, r, c) then return end
     local notes = deepcopy(self.state.notes[k] or {})
     notes[i] = not notes[i] or nil
     if next(notes) == nil then notes = nil end
     self:action(function() self:change("notes", k, notes) end)
+end
+
+function Game:clearSuspectNotes(i)
+    for k, notes in pairs(self.state.notes) do
+        if notes[i] then
+            local updated = deepcopy(notes)
+            updated[i] = nil
+            if next(updated) == nil then updated = nil end
+            self:change("notes", k, updated)
+        end
+    end
 end
 
 -- Remove the automatic X marks a placed person put on their row and column,
@@ -444,6 +497,7 @@ function Game:place(i, r, c)
     self:action(function()
         if who then self:clearAutoMarks(who); self:change("placed", who, nil) end
         self:clearAutoMarks(i)
+        self:clearSuspectNotes(i)
         self:change("placed", i, { r, c })
         self:change("marks", k, nil)
         self:change("notes", k, nil)
@@ -451,7 +505,7 @@ function Game:place(i, r, c)
             local mk = rr .. "," .. cc
             if (rr ~= r or cc ~= c) and Puzzle.standable(p, rr, cc) and not self:occupantAt(rr, cc)
                     and not self.state.marks[mk] then
-                self:change("marks", mk, "auto")
+                self:changeMark(mk, "auto")
             end
         end
         for cc = 1, p.w do cross(r, cc) end
@@ -503,7 +557,13 @@ end
 -- Squares the selected suspect's clue refers to (an option, on by default).
 function Game:updateHighlight()
     self.highlight = nil
-    if self.options.highlight and self.selected and not self.state.solved then
+    if self.selected and not self.state.solved and self.locate_notes then
+        local notes = {}
+        for key, candidates in pairs(self.state.notes or {}) do
+            if candidates[self.selected] then notes[key] = true end
+        end
+        if next(notes) then self.highlight = notes end
+    elseif self.options.highlight and self.selected and not self.state.solved then
         local ok, set = pcall(Parse.cells, self.puzzle, self.selected, self.state.placed)
         if ok then self.highlight = set end
     end
@@ -512,6 +572,34 @@ end
 function Game:onCellsSwipe(cells)
     if self.state.solved then return end
     local p = self.puzzle
+    if self.selected and not self.tool then
+        local suspect = self.selected
+        local first_cell = cells[1]
+        local first_key = first_cell and (first_cell[1] .. "," .. first_cell[2])
+        local remove_note = first_key and self.state.notes[first_key]
+                and self.state.notes[first_key][suspect]
+        self:action(function()
+            for _, rc in ipairs(cells) do
+                local r, c = rc[1], rc[2]
+                local k = r .. "," .. c
+                local current_notes = self.state.notes[k]
+                if remove_note then
+                    if current_notes and current_notes[suspect] then
+                        local notes = deepcopy(current_notes)
+                        notes[suspect] = nil
+                        if next(notes) == nil then notes = nil end
+                        self:change("notes", k, notes)
+                    end
+                elseif Puzzle.standable(p, r, c) and not self:occupantAt(r, c) and not self.state.marks[k]
+                        and not (current_notes and current_notes[suspect]) then
+                    local notes = deepcopy(current_notes or {})
+                    notes[suspect] = true
+                    self:change("notes", k, notes)
+                end
+            end
+        end)
+        return
+    end
     -- if every empty square on the line is already crossed, uncross them instead
     local all_marked = true
     for _, rc in ipairs(cells) do
@@ -524,7 +612,7 @@ function Game:onCellsSwipe(cells)
         for _, rc in ipairs(cells) do
             local k = rc[1] .. "," .. rc[2]
             if Puzzle.standable(p, rc[1], rc[2]) and not self:occupantAt(rc[1], rc[2]) then
-                self:change("marks", k, (not all_marked) or nil)
+                self:changeMark(k, (not all_marked) or nil)
             end
         end
     end)
@@ -543,9 +631,6 @@ function Game:check(auto)
         if not self.state.solved then
             self:bankTime()
             self.state.solved = true
-            -- a clean final board: no notes, no X marks
-            self.state.marks = {}
-            self.state.notes = {}
             self.selected = nil
             self.tool = nil
             self.highlight = nil
@@ -655,6 +740,8 @@ function Game:showQuickTips()
     UIManager:show(InfoMessage:new{
         text = "Quick tips\n\n"
             .. "• Tap a suspect, then tap squares to note where they might be.\n"
+            .. "• With a suspect selected, swipe across squares to note them all.\n"
+            .. "• Use the target button to highlight that suspect's noted squares.\n"
             .. "• Hold a square to place the selected suspect there.\n"
             .. "• With nobody selected, a tap crosses a square out.\n"
             .. "• Dark squares are obstacles: nobody can stand there.\n"
@@ -663,15 +750,53 @@ function Game:showQuickTips()
     })
 end
 
+function Game:toggleOption(name)
+    self.options[name] = not self.options[name]
+    Store.setOption(name, self.options[name])
+    self:refresh()
+end
+
+function Game:setDisplayMode(mode)
+    if not DISPLAY_MODE_LABELS[mode] then return false end
+    self.options.display_mode = mode
+    Store.setOption("display_mode", mode)
+    if self.panel then self.panel:build() end
+    self:refreshDisplay(false)
+    return true
+end
+
+function Game:refreshDisplay(force_full)
+    if self.options.display_mode == "color" then
+        self.color_refresh_count = 0
+        UIManager:setDirty(self, function() return "full", nil, true end)
+    elseif force_full then
+        UIManager:setDirty(self, "full")
+    else
+        UIManager:setDirty(self, "flashui")
+    end
+end
+
+function Game:showDisplayMenu()
+    local dialog
+    local function close() UIManager:close(dialog) end
+    local buttons = {}
+    for _, mode in ipairs(DISPLAY_MODES) do
+        local mode_id, label = mode.id, mode.label
+        buttons[#buttons + 1] = { { text = (self.options.display_mode == mode_id and "✓ " or "") .. label,
+            callback = function() close(); self:setDisplayMode(mode_id) end } }
+    end
+    buttons[#buttons + 1] = { { text = "Back", callback = function() close(); self:showMenu() end } }
+    dialog = ButtonDialog:new{ title = "Display", buttons = buttons }
+    UIManager:show(dialog)
+end
+
 function Game:showMenu()
     local p = self.puzzle
     local dialog
     local function close() UIManager:close(dialog) end
     local function toggle(name)
-        self.options[name] = not self.options[name]
-        Store.setOption(name, self.options[name])
         close()
-        self:refresh()
+        self:toggleOption(name)
     end
     dialog = ButtonDialog:new{
         title = p.title,
@@ -692,7 +817,10 @@ function Game:showMenu()
                 callback = function() toggle("room_names") end } },
             { { text = (self.options.textures and "☑" or "☐") .. " Area textures",
                 callback = function() toggle("textures") end },
-              { text = "Quick tips", callback = function() close(); self:showQuickTips() end } },
+              { text = "Display: " .. DISPLAY_MODE_LABELS[self.options.display_mode],
+                callback = function() close(); self:showDisplayMenu() end } },
+                        { { text = "Quick tips", callback = function() close(); self:showQuickTips() end },
+                            { text = "Refresh screen", callback = function() close(); self:refreshDisplay(true) end } },
             { { text = "Clear X marks & notes", callback = function()
                     close()
                     self:action(function()
@@ -710,6 +838,7 @@ function Game:showMenu()
                                 solved = false, elapsed = 0, hints_shown = 0 }
                             self.started_at = Game.now()
                             self.selected = nil
+                            self.locate_notes = false
                             self.tool = nil
                             self:afterChange()
                         end,
@@ -774,6 +903,7 @@ function Game:save()
 end
 
 function Game:onClose()
+    if self.state.solved then self.state.history = {} end
     self:save()
     UIManager:close(self, "full")
     if self.on_close then self.on_close() end
@@ -795,7 +925,7 @@ function Game:onCloseWidget()
 end
 
 function Game:onShow()
-    UIManager:setDirty(self, "full")
+    self:refreshDisplay(true)
     if not Store.getOption("seen_quick_tips", false) then
         Store.setOption("seen_quick_tips", true)
         UIManager:nextTick(function() self:showQuickTips() end)

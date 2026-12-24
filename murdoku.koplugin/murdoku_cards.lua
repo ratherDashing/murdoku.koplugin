@@ -76,8 +76,8 @@ local function nameBadge(s, name_face, inverted, max_w)
     }
 end
 
-local function faceImage(s, size)
-    local fn = Faces.file(s)
+local function faceImage(s, size, color_mode)
+    local fn = Faces.file(s, color_mode)
     if not fn then return HorizontalSpan:new{ width = size } end
     return ImageWidget:new{ file = fn, width = size, height = size, alpha = true }
 end
@@ -159,7 +159,7 @@ function SuspectPanel:build()
         local head = nameBadge(s, self.f_name, pos ~= nil, col_w)
         local fsz = math.max(10, math.min(col_w, inner_h - head:getSize().h))
         local left = VerticalGroup:new{ align = "center",
-            faceImage(s, fsz),
+            faceImage(s, fsz, g.options.display_mode == "color"),
             head,
         }
         left = CenterContainer:new{ dimen = Geom:new{ w = col_w, h = inner_h }, left }
